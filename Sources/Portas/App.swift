@@ -24,6 +24,9 @@ enum Main {
         if value("--restart").flatMap(Int.init) != nil {
             MainActor.assumeIsolated { CLI.restart(Int(value("--restart")!)!, host) }
         }
+        if args.contains("--check") || args.contains("--update") {
+            MainActor.assumeIsolated { CLI.update(install: args.contains("--update")) }
+        }
         if let state = value("--login") {
             MainActor.assumeIsolated {
                 Prefs.shared.launchAtLogin = state == "on"
@@ -57,6 +60,26 @@ enum CLI {
                 print(model.message ?? "derrubado; religável: \(item?.canRestart ?? false)")
             }
             UserDefaults.standard.synchronize()
+            exit(0)
+        }
+        RunLoop.main.run()
+        exit(1)
+    }
+
+    static func update(install: Bool) -> Never {
+        Task {
+            let updater = Updater.shared
+            await updater.check(manual: true)
+            if let release = updater.available {
+                print("\(Updater.current) -> \(release.version) disponível")
+                if install {
+                    let ok = await updater.install(relaunch: false)
+                    print(updater.status ?? "")
+                    exit(ok ? 0 : 1)
+                }
+            } else {
+                print("\(Updater.current): \(updater.status ?? "sem novidade")")
+            }
             exit(0)
         }
         RunLoop.main.run()
@@ -100,6 +123,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
         Model.local.start(every: 3)
+        Updater.shared.start()
         // aberto junto com o Mac: fica só na barra de menus
         let event = NSAppleEventManager.shared().currentAppleEvent
         if event?.eventID == kAEOpenApplication,

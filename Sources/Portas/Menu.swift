@@ -31,6 +31,7 @@ struct MenuPanel: View {
                 Spacer()
                 if model.busy { ProgressView().controlSize(.small) }
             }
+            UpdateBanner()
             if let request = model.request { confirm(request) }
             if let message = model.message {
                 HStack(alignment: .top) {

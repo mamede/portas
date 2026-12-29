@@ -120,6 +120,7 @@ struct Board: View {
         let apps = filtered.filter { $0.kind == .app }
         VStack(alignment: .leading, spacing: 20) {
             header
+            UpdateBanner()
             if needsSetup {
                 empty("Informe o outro Mac nos ajustes (usuario@nome-do-mac). Precisa de SSH sem senha.")
             } else if model.unreachable {

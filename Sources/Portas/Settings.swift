@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var prefs: Prefs
+    @ObservedObject private var updater = Updater.shared
 
     var body: some View {
         Form {
@@ -18,6 +19,12 @@ struct SettingsView: View {
             Stepper("Esquecido após \(prefs.staleHours) h", value: $prefs.staleHours, in: 1...72)
             Stepper("ou acima de \(megabytes(prefs.staleMB))", value: $prefs.staleMB, in: 100...4000, step: 100)
             TextField("Outro Mac", text: $prefs.remote, prompt: Text("usuario@nome-do-mac"))
+            Toggle("Avisar sobre versões novas", isOn: $prefs.checkUpdates)
+            LabeledContent("Versão \(Updater.current)") {
+                Button("Procurar agora") { Task { await updater.check(manual: true) } }
+            }
+            if let status = updater.status { Text(status).font(.caption).foregroundStyle(.secondary) }
+            UpdateBanner()
             if !prefs.hidden.isEmpty {
                 LabeledContent("Ocultos") {
                     VStack(alignment: .trailing) {
