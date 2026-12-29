@@ -11,10 +11,18 @@ enum Render {
         try? data.write(to: URL(fileURLWithPath: path))
     }
 
-    static func snapshot(to path: String) {
-        let model = Model(entries: Scanner.scan())
-        let board = Board(model: model, search: .constant(""), showApps: .constant(false), snapshot: true)
-            .frame(width: 980)
+    static func snapshot(to path: String, host: Host, menu: Bool) {
+        let model = Model(host: host)
+        model.entries = Scanner.scan(host) ?? []
+        model.loaded = true
+        let search = CommandLine.arguments.firstIndex(of: "--search").map { CommandLine.arguments[$0 + 1] } ?? ""
+        if menu {
+            png(MenuPanel(model: model, prefs: .shared, snapshot: true), scale: 1, to: path)
+            return
+        }
+        let board = Board(model: model, prefs: .shared, search: .constant(search), showApps: .constant(false),
+                          onRemote: .constant(!host.isLocal), snapshot: true)
+            .frame(width: 1000)
             .fixedSize(horizontal: false, vertical: true)
             .background(Theme.background)
             .foregroundStyle(.white)

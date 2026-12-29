@@ -1,20 +1,35 @@
 import Foundation
 
-struct PortEntry: Identifiable, Hashable {
-    enum Kind: String { case server = "Servidor", docker = "Docker", app = "App" }
+struct PortEntry: Identifiable, Hashable, Sendable {
+    enum Kind: Sendable { case server, docker, app }
 
     let port: Int
     let pid: Int32
     let process: String
     let command: String
     let cwd: String
-    let exposed: Bool          // acessível pela rede local, não só por este Mac
-    let container: String?     // container Docker que publica a porta
-    let kind: Kind
+    let exposed: Bool          // acessível pela rede local, não só pelo próprio Mac
+    var container: String? = nil
     var stack: String? = nil   // projeto do docker compose
-    var uptime = ""            // há quanto tempo o processo roda
+    var kind = Kind.app
+    var seconds = 0            // há quanto tempo o processo roda
     var memory = 0             // em MB
-    var branch = ""            // branch do git na pasta do processo
+    var branch = ""
+
+    var id: String { "\(pid):\(port)" }
+    var folder: String {
+        if cwd == "/" || cwd.isEmpty || container != nil { return "" }
+        return (cwd as NSString).abbreviatingWithTildeInPath
+    }
+    var isDockerEngine: Bool {
+        let p = process.lowercased()
+        return p.hasPrefix("com.docke") || p.hasPrefix("orbstack") || p.hasPrefix("vpnkit")
+    }
+    var uptime: String {
+        if seconds >= 86_400 { return "\(seconds / 86_400) d" }
+        if seconds >= 3_600 { return "\(seconds / 3_600) h" }
+        return "\(seconds / 60) min"
+    }
 
     /// O que de fato está rodando, em vez de só "node"
     var service: (name: String, icon: String) {
@@ -24,7 +39,9 @@ struct PortEntry: Identifiable, Hashable {
             if n.contains("studio") { return ("Studio", "slider.horizontal.3") }
             if n.contains("inbucket") || n.contains("mail") { return ("E-mail de teste", "envelope.fill") }
             if n.contains("analytics") { return ("Logs", "waveform") }
-            if n.contains("_db_") || n.hasSuffix("-pg") || n.contains("postgres") { return ("Postgres", "cylinder.fill") }
+            if n.contains("_db_") || n.hasSuffix("-pg") || n.contains("postgres") || n.hasSuffix("-db") {
+                return ("Postgres", "cylinder.fill")
+            }
             if n.contains("redis") { return ("Redis", "cylinder.fill") }
             return (container, "shippingbox.fill")
         }
@@ -44,50 +61,20 @@ struct PortEntry: Identifiable, Hashable {
         return (process, "app.dashed")
     }
 
-    var isWeb: Bool { !["cylinder.fill"].contains(service.icon) }
-
-    var id: String { "\(pid):\(port)" }
-    var name: String { container ?? process }
-    var folder: String {
-        if cwd == "/" || cwd.isEmpty || container != nil { return "" }
-        return (cwd as NSString).abbreviatingWithTildeInPath
-    }
-    var scope: String { exposed ? "Rede local" : "Só este Mac" }
-    var isDockerEngine: Bool {
-        let p = process.lowercased()
-        return p.hasPrefix("com.docke") || p.hasPrefix("orbstack") || p.hasPrefix("vpnkit")
-    }
-}
-
-enum Shell {
-    @discardableResult
-    static func run(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: path)
-        task.arguments = args
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = FileHandle.nullDevice
-        do { try task.run() } catch { return (-1, "") }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        return (task.terminationStatus, String(decoding: data, as: UTF8.self))
-    }
-
-    static var docker: String? {
-        ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", NSHomeDirectory() + "/.orbstack/bin/docker"]
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
-    }
+    var isWeb: Bool { service.icon != "cylinder.fill" }
 }
 
 enum Scanner {
-    static func scan() -> [PortEntry] {
+    /// nil = não deu para falar com o Mac
+    static func scan(_ host: Host) -> [PortEntry]? {
         // -F: saída para máquina (p=pid, c=nome, n=endereço)
-        let raw = Shell.run("/usr/sbin/lsof", ["+c", "0", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"]).out
+        let listing = host.run("/usr/sbin/lsof", ["+c", "0", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
+        if !host.isLocal && (listing.status == 255 || listing.status < 0) { return nil }
+
         var found: [String: (pid: Int32, name: String, port: Int, exposed: Bool)] = [:]
         var pid: Int32 = 0
         var name = ""
-        for line in raw.split(separator: "\n") {
+        for line in listing.out.split(separator: "\n") {
             let value = String(line.dropFirst())
             switch line.first {
             case "p": pid = Int32(value) ?? 0
@@ -95,8 +82,8 @@ enum Scanner {
             case "n":
                 guard let colon = value.lastIndex(of: ":"),
                       let port = Int(value[value.index(after: colon)...]) else { continue }
-                let host = String(value[..<colon])
-                let exposed = !(host.hasPrefix("127.") || host == "[::1]")
+                let address = String(value[..<colon])
+                let exposed = !(address.hasPrefix("127.") || address == "[::1]")
                 let key = "\(pid):\(port)"
                 found[key] = (pid, name, port, exposed || (found[key]?.exposed ?? false))
             default: break
@@ -105,42 +92,43 @@ enum Scanner {
         if found.isEmpty { return [] }
 
         let pids = Set(found.values.map(\.pid)).map(String.init).joined(separator: ",")
-        let commands = commandsByPid(pids)
-        let folders = foldersByPid(pids)
-        let containers = containersByPort()
-        let stats = statsByPid(pids)
+        let commands = commandsByPid(pids, host)
+        let folders = foldersByPid(pids, host)
+        let stats = statsByPid(pids, host)
+        let containers = found.values.contains { $0.name.lowercased().hasPrefix("com.docke") || $0.name.lowercased().hasPrefix("orbstack") }
+            ? containersByPort(host) : [:]
         var branches: [String: String] = [:]
 
         return found.values.map { item in
             let command = commands[item.pid] ?? item.name
             let cwd = folders[item.pid] ?? ""
             var entry = PortEntry(port: item.port, pid: item.pid, process: item.name, command: command,
-                                  cwd: cwd, exposed: item.exposed, container: nil, kind: .app)
-            let container = entry.isDockerEngine ? containers[item.port] : nil
+                                  cwd: cwd, exposed: item.exposed)
             // Python e afins rodam de dentro de um .app do sistema, mas são servidores de projeto
-            let isRuntime = ["node", "python", "ruby", "java", "deno", "bun", "php"]
+            let isRuntime = ["node", "python", "ruby", "java", "deno", "bun", "php", "next-server"]
                 .contains { item.name.lowercased().hasPrefix($0) }
-            let kind: PortEntry.Kind
-            if isRuntime && cwd != "/" && !cwd.isEmpty && !command.hasPrefix("/Applications/") {
-                kind = .server
+            let inFolder = cwd != "/" && !cwd.isEmpty
+            // o Python do Xcode mora em /Applications, mas é usado para servidores de projeto
+            if isRuntime && inFolder && (!command.hasPrefix("/Applications/") || command.hasPrefix("/Applications/Xcode")) {
+                entry.kind = .server
             } else if entry.isDockerEngine {
-                kind = .docker
-            } else if command.contains(".app/Contents/") || command.hasPrefix("/System/")
-                        || command.hasPrefix("/usr/libexec/") || cwd == "/" || cwd.isEmpty {
-                kind = .app
-            } else {
-                kind = .server
+                // sem container é porta interna do próprio Docker/OrbStack
+                if let found = containers[item.port] {
+                    entry.kind = .docker
+                    entry.container = found.name
+                    entry.stack = found.stack
+                }
+            } else if !(command.contains(".app/Contents/") || command.hasPrefix("/System/")
+                        || command.hasPrefix("/usr/libexec/") || !inFolder) {
+                entry.kind = .server
             }
-            entry = PortEntry(port: item.port, pid: item.pid, process: item.name, command: command,
-                              cwd: cwd, exposed: item.exposed, container: container?.name, kind: kind,
-                              stack: container?.stack)
-            if container == nil, let stat = stats[item.pid] {
-                entry.uptime = stat.uptime
+            if entry.container == nil, let stat = stats[item.pid] {
+                entry.seconds = stat.seconds
                 entry.memory = stat.memory
             }
-            if kind == .server {
+            if entry.kind == .server {
                 if branches[cwd] == nil {
-                    branches[cwd] = Shell.run("/usr/bin/git", ["-C", cwd, "branch", "--show-current"]).out
+                    branches[cwd] = host.run("/usr/bin/git", ["-C", cwd, "branch", "--show-current"]).out
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                 }
                 entry.branch = branches[cwd] ?? ""
@@ -150,85 +138,59 @@ enum Scanner {
         .sorted { $0.port < $1.port }
     }
 
-    static func commandsByPid(_ pids: String) -> [Int32: String] {
+    static func commandsByPid(_ pids: String, _ host: Host) -> [Int32: String] {
         var result: [Int32: String] = [:]
-        for line in Shell.run("/bin/ps", ["-ww", "-o", "pid=,command=", "-p", pids]).out.split(separator: "\n") {
+        for line in host.run("/bin/ps", ["-ww", "-o", "pid=,command=", "-p", pids]).out.split(separator: "\n") {
             let parts = line.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
             if parts.count == 2, let pid = Int32(parts[0]) { result[pid] = String(parts[1]) }
         }
         return result
     }
 
-    private static func statsByPid(_ pids: String) -> [Int32: (uptime: String, memory: Int)] {
-        var result: [Int32: (uptime: String, memory: Int)] = [:]
-        for line in Shell.run("/bin/ps", ["-o", "pid=,etime=,rss=", "-p", pids]).out.split(separator: "\n") {
+    private static func statsByPid(_ pids: String, _ host: Host) -> [Int32: (seconds: Int, memory: Int)] {
+        var result: [Int32: (seconds: Int, memory: Int)] = [:]
+        for line in host.run("/bin/ps", ["-o", "pid=,etime=,rss=", "-p", pids]).out.split(separator: "\n") {
             let parts = line.split(separator: " ")
             guard parts.count == 3, let pid = Int32(parts[0]), let kb = Int(parts[2]) else { continue }
-            result[pid] = (humanTime(String(parts[1])), kb / 1024)
+            result[pid] = (seconds(String(parts[1])), kb / 1024)
         }
         return result
     }
 
     // etime vem como [[dd-]hh:]mm:ss
-    private static func humanTime(_ etime: String) -> String {
-        let days = etime.contains("-") ? Int(etime.prefix { $0 != "-" }) ?? 0 : 0
-        if days > 0 { return "\(days) d" }
-        let clock = etime.split(separator: ":").compactMap { Int($0) }
-        if clock.count == 3 { return "\(clock[0]) h" }
-        return "\(clock.first ?? 0) min"
+    private static func seconds(_ etime: String) -> Int {
+        let split = etime.split(separator: "-")
+        let days = split.count == 2 ? Int(split[0]) ?? 0 : 0
+        let clock = split.last?.split(separator: ":").compactMap { Int($0) } ?? []
+        return days * 86_400 + clock.reduce(0) { $0 * 60 + $1 }
     }
 
-    private static func foldersByPid(_ pids: String) -> [Int32: String] {
+    private static func foldersByPid(_ pids: String, _ host: Host) -> [Int32: String] {
         var result: [Int32: String] = [:]
         var pid: Int32 = 0
-        for line in Shell.run("/usr/sbin/lsof", ["-a", "-d", "cwd", "-p", pids, "-F", "pn"]).out.split(separator: "\n") {
+        for line in host.run("/usr/sbin/lsof", ["-a", "-d", "cwd", "-p", pids, "-F", "pn"]).out.split(separator: "\n") {
             if line.first == "p" { pid = Int32(line.dropFirst()) ?? 0 }
             if line.first == "n" { result[pid] = String(line.dropFirst()) }
         }
         return result
     }
 
-    private static func containersByPort() -> [Int: (name: String, stack: String)] {
-        guard let docker = Shell.docker else { return [:] }
+    private static func containersByPort(_ host: Host) -> [Int: (name: String, stack: String)] {
+        guard let docker = host.docker else { return [:] }
         var result: [Int: (name: String, stack: String)] = [:]
-        let out = Shell.run(docker, ["ps", "--format", "{{.Names}}\t{{.Ports}}\t{{.Label \"com.docker.compose.project\"}}"]).out
+        let out = host.run(docker, ["ps", "--format", "{{.Names}}\t{{.Ports}}\t{{.Label \"com.docker.compose.project\"}}"]).out
         for line in out.split(separator: "\n") {
             let columns = line.split(separator: "\t", omittingEmptySubsequences: false)
             guard columns.count == 3 else { continue }
             // ex.: 0.0.0.0:54322->5432/tcp, [::]:8000-8002->8000-8002/tcp
             for mapping in columns[1].components(separatedBy: ", ") {
                 guard let arrow = mapping.range(of: "->"),
-                      let host = mapping[..<arrow.lowerBound].split(separator: ":").last else { continue }
-                let bounds = host.split(separator: "-").compactMap { Int($0) }
+                      let published = mapping[..<arrow.lowerBound].split(separator: ":").last else { continue }
+                let bounds = published.split(separator: "-").compactMap { Int($0) }
                 guard let first = bounds.first, let last = bounds.last, first <= last else { continue }
                 for port in first...last { result[port] = (String(columns[0]), String(columns[2])) }
             }
         }
         return result
-    }
-
-    enum StopResult { case stopped, stillRunning, failed(String) }
-
-    /// Derruba o que está na porta. Container: `docker stop`. Processo: SIGTERM (ou SIGKILL se `force`).
-    static func stop(_ entry: PortEntry, force: Bool = false) -> StopResult {
-        if let container = entry.container, let docker = Shell.docker {
-            return Shell.run(docker, ["stop", container]).status == 0
-                ? .stopped : .failed("O Docker não conseguiu parar \(container).")
-        }
-        if entry.isDockerEngine {
-            return .failed("Essa porta é do próprio Docker. Encerre pelo Docker Desktop.")
-        }
-        // O PID pode ter sido reaproveitado desde a última leitura
-        guard let current = commandsByPid(String(entry.pid))[entry.pid] else { return .stopped }
-        guard current == entry.command else { return .failed("O processo mudou. Atualize a lista e tente de novo.") }
-
-        if kill(entry.pid, force ? SIGKILL : SIGTERM) != 0 {
-            return .failed(String(cString: strerror(errno)))
-        }
-        for _ in 0..<20 {
-            usleep(100_000)
-            if commandsByPid(String(entry.pid))[entry.pid] == nil { return .stopped }
-        }
-        return .stillRunning
     }
 }

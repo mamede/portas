@@ -16,10 +16,18 @@ cat > Portas.app/Contents/Info.plist <<'PLIST'
   <key>CFBundleExecutable</key><string>Portas</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
 </dict></plist>
 PLIST
 Portas.app/Contents/MacOS/Portas --icon .build/AppIcon.iconset
 iconutil -c icns .build/AppIcon.iconset -o Portas.app/Contents/Resources/AppIcon.icns
 codesign --force --sign - Portas.app
 echo "Pronto: $(pwd)/Portas.app"
+
+# ./build.sh install  -> copia para /Applications
+if [ "${1:-}" = "install" ]; then
+  pkill -x Portas || true
+  rm -rf /Applications/Portas.app
+  cp -R Portas.app /Applications/
+  echo "Instalado em /Applications/Portas.app"
+fi

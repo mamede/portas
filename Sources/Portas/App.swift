@@ -4,45 +4,113 @@ import SwiftUI
 @main
 enum Main {
     static func main() {
-        // `Portas --list` imprime a lista sem abrir a janela
-        if CommandLine.arguments.contains("--list") {
-            for e in Scanner.scan() {
-                print("\(e.port)\t\(e.kind.rawValue)\t\(e.name)\t\(e.pid)\t\(e.scope)\t\(e.folder)")
+        let args = CommandLine.arguments
+        func value(_ flag: String) -> String? {
+            args.firstIndex(of: flag).flatMap { args.count > $0 + 1 ? args[$0 + 1] : nil }
+        }
+        let host = Host(ssh: value("--host"))
+
+        // Uso sem janela, para testar e automatizar
+        if args.contains("--list") {
+            guard let entries = Scanner.scan(host) else { print("sem conexão"); exit(1) }
+            for e in entries {
+                print("\(e.port)\t\(e.service.name)\t\(e.pid)\t\(e.uptime)\t\(e.memory) MB\t\(e.container ?? e.folder)")
             }
             return
         }
-        if let i = CommandLine.arguments.firstIndex(of: "--stop"),
-           let port = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Int.init) {
-            for e in Scanner.scan() where e.port == port { print(Scanner.stop(e)) }
+        if let port = value("--stop").flatMap(Int.init) {
+            MainActor.assumeIsolated { CLI.stop(port, host) }
+        }
+        if value("--restart").flatMap(Int.init) != nil {
+            MainActor.assumeIsolated { CLI.restart(Int(value("--restart")!)!, host) }
+        }
+        if let state = value("--login") {
+            MainActor.assumeIsolated {
+                Prefs.shared.launchAtLogin = state == "on"
+                print("abrir no login: \(Prefs.shared.launchAtLogin)")
+            }
             return
         }
-        // `Portas --snapshot arquivo.png` e `--icon pasta.iconset` desenham sem abrir a janela
-        if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), CommandLine.arguments.count > i + 1 {
-            MainActor.assumeIsolated { Render.snapshot(to: CommandLine.arguments[i + 1]) }
+        if let path = value("--snapshot") {
+            MainActor.assumeIsolated { Render.snapshot(to: path, host: host, menu: args.contains("--menu")) }
             return
         }
-        if let i = CommandLine.arguments.firstIndex(of: "--icon"), CommandLine.arguments.count > i + 1 {
-            MainActor.assumeIsolated { Render.iconset(to: CommandLine.arguments[i + 1]) }
+        if let folder = value("--icon") {
+            MainActor.assumeIsolated { Render.iconset(to: folder) }
             return
         }
         PortasApp.main()
     }
 }
 
+/// `--stop` e `--restart` passam pelo mesmo caminho dos botões
+@MainActor
+enum CLI {
+    static func stop(_ port: Int, _ host: Host) -> Never {
+        let model = Model(host: host)
+        Task {
+            await model.refresh()
+            let matches = model.entries.filter { $0.port == port }
+            if matches.isEmpty { print("nada na porta \(port)") } else {
+                await model.stop(StopRequest(title: "", message: "", entries: matches))
+                let item = model.history.first { $0.port == port }
+                print(model.message ?? "derrubado; religável: \(item?.canRestart ?? false)")
+            }
+            UserDefaults.standard.synchronize()
+            exit(0)
+        }
+        RunLoop.main.run()
+        exit(1)
+    }
+
+    static func restart(_ port: Int, _ host: Host) -> Never {
+        let model = Model(host: host)
+        Task {
+            guard let item = model.history.first(where: { $0.port == port }) else { print("sem histórico"); exit(1) }
+            await model.restart(item)
+            print(model.message ?? "religado")
+            UserDefaults.standard.synchronize()
+            exit(0)
+        }
+        RunLoop.main.run()
+        exit(1)
+    }
+}
+
 struct PortasApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @StateObject private var local = Model.local
+    @StateObject private var prefs = Prefs.shared
 
     var body: some Scene {
-        Window("Portas", id: "main") { ContentView() }
-            .defaultSize(width: 980, height: 720)
+        Window("Portas", id: "main") { ContentView(local: local) }
+            .defaultSize(width: 1000, height: 760)
             .windowStyle(.hiddenTitleBar)
+
+        MenuBarExtra {
+            MenuPanel(model: local, prefs: prefs)
+        } label: {
+            MenuLabel(model: local, prefs: prefs)
+        }
+        .menuBarExtraStyle(.window)
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate()
+        Model.local.start(every: 3)
+        // aberto junto com o Mac: fica só na barra de menus
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        if event?.eventID == kAEOpenApplication,
+           event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem {
+            NSApp.setActivationPolicy(.accessory)
+            DispatchQueue.main.async { NSApp.windows.filter { $0.title == "Portas" }.forEach { $0.close() } }
+        } else {
+            NSApp.setActivationPolicy(Prefs.shared.showInDock ? .regular : .accessory)
+            NSApp.activate()
+        }
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    // fechar a janela mantém o ícone na barra de menus
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }

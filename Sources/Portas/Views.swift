@@ -18,70 +18,130 @@ enum Theme {
     }
 }
 
+func megabytes(_ mb: Int) -> String {
+    mb < 1024 ? "\(mb) MB" : String(format: "%.1f GB", Double(mb) / 1024).replacingOccurrences(of: ".", with: ",")
+}
+
+func presented<T>(_ value: Binding<T?>) -> Binding<Bool> {
+    Binding(get: { value.wrappedValue != nil }, set: { if !$0 { value.wrappedValue = nil } })
+}
+
 struct ContentView: View {
-    @StateObject var model = Model()
+    @ObservedObject var local: Model
+    @StateObject private var remote = Model(host: Host(ssh: nil))
+    @ObservedObject private var prefs = Prefs.shared
+    @State private var onRemote = false
     @State private var search = ""
     @State private var showApps = false
 
+    private var model: Model { onRemote ? remote : local }
+
     var body: some View {
         ScrollView {
-            Board(model: model, search: $search, showApps: $showApps)
+            BoardHost(model: model, prefs: prefs, search: $search, showApps: $showApps, onRemote: $onRemote)
         }
+        .id(onRemote)
         .background(Theme.background.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .frame(minWidth: 760, minHeight: 480)
-        .task {
-            while !Task.isCancelled {
-                if !model.busy { await model.refresh() }
-                try? await Task.sleep(for: .seconds(3))
-            }
+        .frame(minWidth: 780, minHeight: 480)
+        .onChange(of: onRemote) { connect() }
+        .onChange(of: prefs.remote) { connect() }
+        .onDisappear { remote.stopLoop() }
+    }
+
+    private func connect() {
+        guard onRemote, !prefs.remote.isEmpty else { remote.stopLoop(); return }
+        let host = Host(ssh: prefs.remote)
+        if remote.host != host {
+            remote.host = host
+            remote.entries = []
+            remote.loaded = false
         }
-        .confirmationDialog(model.request?.title ?? "", isPresented: bound($model.request),
+        remote.start(every: 8)
+    }
+}
+
+/// Observa o modelo da aba atual e cuida dos diálogos
+struct BoardHost: View {
+    @ObservedObject var model: Model
+    @ObservedObject var prefs: Prefs
+    @Binding var search: String
+    @Binding var showApps: Bool
+    @Binding var onRemote: Bool
+    @State private var renaming: ProjectGroup?
+    @State private var newName = ""
+
+    var body: some View {
+        Board(model: model, prefs: prefs, search: $search, showApps: $showApps, onRemote: $onRemote) { group in
+            newName = model.title(group)
+            renaming = group
+        }
+        .confirmationDialog(model.request?.title ?? "", isPresented: presented($model.request),
                             presenting: model.request) { request in
             Button(request.force ? "Forçar" : "Derrubar", role: .destructive) { Task { await model.stop(request) } }
             Button("Cancelar", role: .cancel) {}
         } message: { Text($0.message) }
-        .alert("Não deu", isPresented: bound($model.message), presenting: model.message) { _ in
+        .alert("Não deu", isPresented: presented($model.message), presenting: model.message) { _ in
             Button("OK") {}
         } message: { Text($0) }
-    }
-
-    private func bound<T>(_ value: Binding<T?>) -> Binding<Bool> {
-        Binding(get: { value.wrappedValue != nil }, set: { if !$0 { value.wrappedValue = nil } })
+        .alert("Apelido do projeto", isPresented: presented($renaming), presenting: renaming) { group in
+            TextField(group.title, text: $newName)
+            Button("Salvar") {
+                let name = newName.trimmingCharacters(in: .whitespaces)
+                prefs.names[group.id] = name.isEmpty || name == group.title ? nil : name
+            }
+            Button("Cancelar", role: .cancel) {}
+        }
     }
 }
 
 struct Board: View {
     @ObservedObject var model: Model
+    @ObservedObject var prefs: Prefs
     @Binding var search: String
     @Binding var showApps: Bool
+    @Binding var onRemote: Bool
     var snapshot = false
+    var rename: (ProjectGroup) -> Void = { _ in }
+    @State private var settings = false
 
     private var filtered: [PortEntry] {
-        model.entries.filter { e in
-            search.isEmpty || "\(e.port) \(e.name) \(e.stack ?? "") \(e.cwd)".localizedCaseInsensitiveContains(search)
+        model.visible.filter { e in
+            let name = prefs.names[ProjectGroup.key(e)] ?? ""
+            return search.isEmpty || "\(e.port) \(e.service.name) \(e.stack ?? "") \(e.cwd) \(e.branch) \(name)"
+                .localizedCaseInsensitiveContains(search)
         }
     }
+
+    private var needsSetup: Bool { onRemote && prefs.remote.isEmpty }
 
     var body: some View {
         let groups = ProjectGroup.build(filtered)
         let apps = filtered.filter { $0.kind == .app }
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(alignment: .leading, spacing: 20) {
             header
-            if model.loaded && groups.isEmpty {
-                Text(search.isEmpty ? "Nenhum servidor de pé." : "Nada com “\(search)”.")
-                    .foregroundStyle(Theme.soft).frame(maxWidth: .infinity).padding(40)
+            if needsSetup {
+                empty("Informe o outro Mac nos ajustes (usuario@nome-do-mac). Precisa de SSH sem senha.")
+            } else if model.unreachable {
+                empty("Não consegui falar com \(model.host.webName).")
+            } else if !model.loaded {
+                empty("Lendo as portas…")
+            } else {
+                portAnswer
+                if groups.isEmpty && search.isEmpty { empty("Nenhum servidor de pé.") }
             }
+            if !model.stale.isEmpty && search.isEmpty { staleBanner }
             // duas colunas, sempre preenchendo a mais baixa
             HStack(alignment: .top, spacing: 16) {
                 ForEach(Array(columns(groups).enumerated()), id: \.offset) { _, column in
                     VStack(spacing: 16) {
-                        ForEach(column) { Card(group: $0, model: model) }
+                        ForEach(column) { Card(group: $0, model: model, prefs: prefs, rename: rename) }
                     }
                     .frame(maxWidth: .infinity)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
+            if !model.history.isEmpty && !needsSetup { historySection }
             if !apps.isEmpty { appsSection(apps) }
         }
         .padding(.horizontal, 28)
@@ -89,38 +149,96 @@ struct Board: View {
         .padding(.bottom, 28)
     }
 
+    private func empty(_ text: String) -> some View {
+        Text(text).foregroundStyle(Theme.soft).frame(maxWidth: .infinity).padding(30)
+    }
+
+    /// Buscar um número responde se a porta está livre
+    @ViewBuilder private var portAnswer: some View {
+        if let port = Int(search), port > 0, port < 65_536, !model.entries.contains(where: { $0.port == port }) {
+            let busy = model.host.isLocal && Control.isBusy(port)
+            Label(busy ? "A porta \(String(port)) está ocupada por um processo do sistema ou de outro usuário."
+                       : "A porta \(String(port)) está livre.",
+                  systemImage: busy ? "lock.fill" : "checkmark.circle.fill")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(busy ? Theme.warn : .green)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background((busy ? Theme.warn : .green).opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
+    private var staleBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "moon.zzz.fill").foregroundStyle(Theme.warn)
+            Text(model.stale.count == 1 ? "1 esquecido" : "\(model.stale.count) esquecidos").fontWeight(.semibold)
+            Text("rodando há mais de \(prefs.staleHours) h ou usando mais de \(megabytes(prefs.staleMB)) · "
+                 + megabytes(ProjectGroup.memory(model.stale)))
+                .font(.callout).foregroundStyle(Theme.soft).lineLimit(1)
+            Spacer()
+            StopAll(label: "Limpar esquecidos") {
+                model.ask("Limpar \(model.stale.count) esquecidos?", model.stale)
+            }
+        }
+        .padding(14)
+        .background(Theme.warn.opacity(0.1), in: RoundedRectangle(cornerRadius: 14))
+    }
+
     private var header: some View {
-        HStack(alignment: .center, spacing: 20) {
+        HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Portas").font(.system(size: 34, weight: .bold, design: .rounded))
                 HStack(spacing: 14) {
-                    stat("servidores", model.entries.filter { $0.kind == .server }.count, .green)
-                    stat("no Docker", model.entries.filter { $0.kind == .docker }.count, .blue)
-                    stat("de memória", megabytes(ProjectGroup.build(model.entries).reduce(0) { $0 + $1.memory }), .purple)
-                    stat("abertas na rede", model.entries.filter { $0.exposed && $0.kind != .app }.count, Theme.warn)
+                    stat(model.servers.filter { $0.kind == .server }.count == 1 ? "servidor" : "servidores",
+                         String(model.servers.filter { $0.kind == .server }.count), .green)
+                    stat("no Docker", String(model.servers.filter { $0.kind == .docker }.count), .blue)
+                    stat("de memória", megabytes(ProjectGroup.memory(model.servers)), .purple)
+                    stat("abertas na rede", String(model.servers.filter(\.exposed).count), Theme.warn)
                 }
             }
-            Spacer()
+            Spacer(minLength: 8)
             if model.busy { ProgressView().controlSize(.small) }
+            HStack(spacing: 2) {
+                tab("Este Mac", false)
+                tab("Outro Mac", true)
+            }
+            .padding(3)
+            .background(Theme.card, in: Capsule())
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(Theme.soft)
                 if snapshot {
-                    Text("Porta ou projeto").foregroundStyle(Theme.soft).frame(maxWidth: .infinity, alignment: .leading)
+                    Text(search.isEmpty ? "Porta ou projeto" : search).foregroundStyle(Theme.soft)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     TextField("Porta ou projeto", text: $search).textFieldStyle(.plain)
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 9)
-            .frame(width: 230)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(width: 180)
             .background(Theme.card, in: Capsule())
             .overlay(Capsule().stroke(Theme.line))
+            Button { settings = true } label: {
+                Image(systemName: "gearshape.fill").foregroundStyle(Theme.soft)
+                    .frame(width: 32, height: 32).background(Theme.card, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $settings, arrowEdge: .bottom) { SettingsView(prefs: prefs) }
         }
     }
 
-    private func stat(_ label: String, _ value: CustomStringConvertible, _ color: Color) -> some View {
+    private func tab(_ label: String, _ remote: Bool) -> some View {
+        Button(label) { onRemote = remote }
+            .buttonStyle(.plain)
+            .font(.callout.weight(.medium))
+            .padding(.horizontal, 12).padding(.vertical, 5)
+            .background(onRemote == remote ? Color.white.opacity(0.14) : .clear, in: Capsule())
+            .fixedSize()
+    }
+
+    private func stat(_ label: String, _ value: String, _ color: Color) -> some View {
         HStack(spacing: 6) {
             Circle().fill(color).frame(width: 7, height: 7)
-            Text(value.description + " " + label).font(.callout).foregroundStyle(Theme.soft)
+            Text(value + " " + label).font(.callout).foregroundStyle(Theme.soft).lineLimit(1)
         }
     }
 
@@ -130,9 +248,24 @@ struct Board: View {
         for group in groups {
             let i = height[0] <= height[1] ? 0 : 1
             result[i].append(group)
-            height[i] += group.entries.count * 2 + group.sections.count + 3
+            height[i] += group.entries.count * 2 + group.blocks.count + 3
         }
         return result
+    }
+
+    private var historySection: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Derrubados há pouco").fontWeight(.semibold)
+                Spacer()
+                StopAll(label: "Limpar lista", hoverColor: .white) {
+                    prefs.history.removeAll { $0.remote == !model.host.isLocal }
+                }
+            }
+            ForEach(model.history.prefix(8)) { HistoryRow(item: $0, model: model) }
+        }
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func appsSection(_ apps: [PortEntry]) -> some View {
@@ -149,9 +282,9 @@ struct Board: View {
             }
             .buttonStyle(.plain)
             if showApps {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 250), spacing: 10)], spacing: 10) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
                     ForEach(apps) { e in
-                        PortRow(entry: e, model: model)
+                        PortRow(entry: e, model: model, prefs: prefs)
                             .padding(.vertical, 2)
                             .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
                     }
@@ -161,15 +294,14 @@ struct Board: View {
     }
 }
 
-func megabytes(_ mb: Int) -> String {
-    mb < 1024 ? "\(mb) MB" : String(format: "%.1f GB", Double(mb) / 1024).replacingOccurrences(of: ".", with: ",")
-}
-
 struct Card: View {
     let group: ProjectGroup
     @ObservedObject var model: Model
+    @ObservedObject var prefs: Prefs
+    var rename: (ProjectGroup) -> Void
 
     var body: some View {
+        let title = model.title(group)
         let tint = Theme.tint(group.title)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
@@ -180,39 +312,44 @@ struct Card: View {
                         if group.isDocker {
                             Image(systemName: "shippingbox.fill").font(.system(size: 17, weight: .bold))
                         } else {
-                            Text(group.title.prefix(1).uppercased()).font(.system(size: 20, weight: .heavy, design: .rounded))
+                            Text(title.prefix(1).uppercased()).font(.system(size: 20, weight: .heavy, design: .rounded))
                         }
                     }
                     .foregroundStyle(.black.opacity(0.7))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(group.title).font(.system(size: 16, weight: .bold, design: .rounded)).lineLimit(1)
+                    Text(title).font(.system(size: 16, weight: .bold, design: .rounded)).lineLimit(1)
                     Text(summary).font(.caption).foregroundStyle(Theme.soft).lineLimit(1)
                 }
                 Spacer()
                 if group.entries.count > 1 {
-                    StopAll(label: "Derrubar tudo") { model.ask(group.title, group.entries) }
+                    StopAll(label: "Derrubar tudo") { model.ask("Derrubar tudo de \(title)?", group.entries) }
                 }
             }
             .padding(14)
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button("Dar um apelido…") { rename(group) }
+                Button("Ocultar este projeto") { prefs.hidden.insert(group.id) }
+            }
 
-            ForEach(group.sections) { section in
+            ForEach(group.blocks) { block in
                 Rectangle().fill(Theme.line).frame(height: 1)
                 VStack(alignment: .leading, spacing: 2) {
-                    if !section.title.isEmpty {
+                    if !block.title.isEmpty {
                         HStack(spacing: 6) {
-                            Image(systemName: "arrow.triangle.branch").foregroundStyle(tint)
-                            Text(section.title).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                            Text(section.detail).foregroundStyle(Theme.soft).lineLimit(1).truncationMode(.head)
+                            Image(systemName: block.entries[0].branch.isEmpty ? "folder" : "arrow.triangle.branch").foregroundStyle(tint)
+                            Text(block.title).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                            Text(block.detail).foregroundStyle(Theme.soft).lineLimit(1).truncationMode(.head)
                             Spacer()
-                            if group.sections.count > 1 && section.entries.count > 1 {
-                                StopAll(label: "Derrubar") { model.ask(section.title, section.entries) }
+                            if group.blocks.count > 1 && block.entries.count > 1 {
+                                StopAll(label: "Derrubar") { model.ask("Derrubar \(block.title)?", block.entries) }
                             }
                         }
                         .font(.caption)
                         .padding(.horizontal, 8).padding(.bottom, 2)
                         .frame(height: 24)
                     }
-                    ForEach(section.entries) { PortRow(entry: $0, tint: tint, model: model) }
+                    ForEach(block.entries) { PortRow(entry: $0, tint: tint, model: model, prefs: prefs) }
                 }
                 .padding(8)
             }
@@ -231,6 +368,7 @@ struct Card: View {
 
 struct StopAll: View {
     let label: String
+    var hoverColor = Theme.danger
     let run: () -> Void
     @State private var hover = false
 
@@ -238,9 +376,9 @@ struct StopAll: View {
         Button(label, action: run)
             .buttonStyle(.plain)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(hover ? Theme.danger : Theme.soft)
+            .foregroundStyle(hover ? hoverColor : Theme.soft)
             .padding(.horizontal, 10).padding(.vertical, 4)
-            .background((hover ? Theme.danger : .white).opacity(0.1), in: Capsule())
+            .background((hover ? hoverColor : .white).opacity(0.1), in: Capsule())
             .onHover { hover = $0 }
     }
 }
@@ -249,9 +387,12 @@ struct PortRow: View {
     let entry: PortEntry
     var tint: Color = .white
     @ObservedObject var model: Model
+    @ObservedObject var prefs: Prefs
     @State private var hover = false
 
     var body: some View {
+        // no outro Mac, só dá para abrir o que aceita conexão de fora
+        let openable = entry.isWeb && (model.host.isLocal || entry.exposed)
         HStack(spacing: 10) {
             Image(systemName: entry.service.icon)
                 .font(.system(size: 12, weight: .semibold)).foregroundStyle(tint)
@@ -259,11 +400,14 @@ struct PortRow: View {
                 .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             VStack(alignment: .leading, spacing: 1) {
                 Text(entry.service.name).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                if !entry.uptime.isEmpty {
+                if entry.seconds > 0 {
                     Text("há \(entry.uptime) · \(megabytes(entry.memory))").font(.caption2).foregroundStyle(Theme.soft)
                 }
             }
             Spacer(minLength: 4)
+            if prefs.isStale(entry) {
+                Image(systemName: "moon.zzz.fill").font(.caption).foregroundStyle(Theme.warn).help("Esquecido")
+            }
             if entry.exposed {
                 Image(systemName: "wifi").font(.caption).foregroundStyle(Theme.warn)
                     .help("Outros aparelhos da sua rede alcançam essa porta")
@@ -272,10 +416,10 @@ struct PortRow: View {
                 .font(.system(size: 14, weight: .bold, design: .monospaced))
                 .frame(width: 66, alignment: .trailing)
             action("arrow.up.right", "Abrir no navegador", .white) {
-                NSWorkspace.shared.open(URL(string: "http://localhost:\(entry.port)")!)
+                NSWorkspace.shared.open(URL(string: "http://\(model.host.webName):\(entry.port)")!)
             }
-            .opacity(entry.isWeb ? (hover ? 1 : 0.55) : 0)
-            .disabled(!entry.isWeb)
+            .opacity(openable ? (hover ? 1 : 0.55) : 0)
+            .disabled(!openable)
             action("power", "Derrubar", Theme.danger) { model.ask(entry) }
                 .opacity(hover ? 1 : 0.6)
         }
@@ -285,7 +429,7 @@ struct PortRow: View {
         .onHover { hover = $0 }
         .help(entry.command)
         .contextMenu {
-            if !entry.cwd.isEmpty && entry.cwd != "/" && entry.container == nil {
+            if model.host.isLocal && !entry.folder.isEmpty {
                 Button("Mostrar pasta no Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: entry.cwd)) }
             }
             Button("Copiar comando") {
